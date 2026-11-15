@@ -38,6 +38,9 @@ export interface AgentMessage {
   finished: boolean;
 }
 
+export type MessageDisposition = "accepted" | "duplicate";
+export type DeliveryStatus = "accepted" | "not-sent" | "rejected" | "unknown";
+
 export interface MessageReceipt {
   messageId: string;
   projectId: string;

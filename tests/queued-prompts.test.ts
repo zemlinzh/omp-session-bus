@@ -139,7 +139,7 @@ describe("queued peer notifications and authoritative conversation state", () =>
         queue.cancelMessage(incoming.messageId);
         expect(thread.sender.receive(response)).toBe(round === 19 ? "terminal" : "request");
         if (round < 19) {
-          thread.incoming = thread.sender.reply(response.messageId, `Next round ${round + 2}`);
+          thread.incoming = thread.sender.reply(response.messageId, `Next round ${round + 2}`, false);
           book.receive(thread.incoming);
         }
       }
@@ -164,7 +164,7 @@ describe("queued peer notifications and authoritative conversation state", () =>
     queue.dispose();
   });
 
-  for (const terminal of ["done", "stop", "fail", "remote-close"] as const) {
+  for (const terminal of ["done", "stop", "rejected", "remote-close"] as const) {
     test(`${terminal} withdraws admitted actionable work but preserves unrelated work`, async () => {
       const { sender, book, host, queue, request } = fixture();
       const unrelatedSteer = user("Independent steering");
@@ -182,8 +182,9 @@ describe("queued peer notifications and authoritative conversation state", () =>
       } else if (terminal === "stop") {
         book.stop(request.conversationId);
         queue.cancelConversation(request.conversationId);
-      } else if (terminal === "fail") {
-        book.fail(request.conversationId);
+      } else if (terminal === "rejected") {
+        const outgoing = book.reply(request.messageId, "Refused continuation", false);
+        book.settleDelivery(outgoing, "rejected", undefined, "Receiver refused");
         queue.cancelConversation(request.conversationId);
       } else {
         expect(book.receive(sender.stop(request.conversationId)!)).toBe("terminal");
@@ -218,7 +219,7 @@ describe("queued peer notifications and authoritative conversation state", () =>
   test("authoritative liveness rejects late admission even without an explicit cancellation", async () => {
     const { book, host, queue, request } = fixture();
     const delivery = queue.submit(request, payload(request));
-    book.fail(request.conversationId);
+    book.stop(request.conversationId);
     const admission = await host.admit();
     expect(host.pending()).toEqual([]);
     admission.finish.resolve();

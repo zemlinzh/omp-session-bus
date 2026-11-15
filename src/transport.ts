@@ -14,6 +14,8 @@ import {
   type AgentState,
   type MessageReceipt,
   type PeerInfo,
+  type MessageDisposition,
+  type DeliveryStatus,
 } from "./protocol.js";
 
 const REQUEST_TIMEOUT_MS = 5_000;
@@ -36,7 +38,22 @@ export interface LocalPeerOptions {
   rootDir?: string;
   metadata: Metadata;
   getState: () => AgentState;
-  onMessage: (message: AgentMessage) => void | Promise<void>;
+  onMessage: (message: AgentMessage) => MessageDisposition | Promise<MessageDisposition>;
+}
+
+export class DeliveryError extends Error {
+  readonly outgoing: AgentMessage;
+  constructor(readonly status: Exclude<DeliveryStatus, "accepted">, message: AgentMessage, cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = "DeliveryError";
+    this.outgoing = { ...message };
+  }
+}
+
+class RequestError extends Error {
+  constructor(readonly status: Exclude<DeliveryStatus, "accepted">, cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+  }
 }
 
 function object(value: unknown): Record<string, unknown> {
@@ -185,18 +202,30 @@ export class LocalPeer {
     return peers.sort((a, b) => a.agentId.localeCompare(b.agentId));
   }
 
-  async send(message: AgentMessage): Promise<MessageReceipt> {
+  /** Validate all locally knowable send conditions before creating a turn. */
+  preflight(message: AgentMessage): void {
     this.#assertOpen();
     validateMessage(message);
     if (message.projectId !== this.#projectId) throw new Error("Message project must be this live agent's project");
     if (message.from !== this.agentId) throw new Error("Message sender must be this live agent");
     if (message.to === this.agentId) throw new Error("Cannot send to the same agent");
+    frame({ version: PROTOCOL_VERSION, projectId: this.#projectId, kind: "deliver", from: this.agentId, to: message.to, message });
+    if (this.#outgoing >= MAX_OUTGOING_REQUESTS || this.#connections.size + this.#dialing >= MAX_CONNECTIONS) throw new Error("Local agent connection limit reached");
+  }
+
+  async send(message: AgentMessage): Promise<MessageReceipt> {
     const sent = { ...message };
-    const response = await this.#request(sent.to, {
-      version: PROTOCOL_VERSION, projectId: this.#projectId, kind: "deliver", from: this.agentId, to: sent.to, message: sent,
-    });
-    if (response.kind !== "receipt") throw new Error("Expected a delivery receipt");
-    return response.receipt;
+    try { this.preflight(sent); }
+    catch (error) { throw new DeliveryError("not-sent", sent, error); }
+    try {
+      const response = await this.#request(sent.to, {
+        version: PROTOCOL_VERSION, projectId: this.#projectId, kind: "deliver", from: this.agentId, to: sent.to, message: sent,
+      });
+      if (response.kind !== "receipt") throw new Error("Expected a delivery receipt");
+      return response.receipt;
+    } catch (error) {
+      throw new DeliveryError(error instanceof RequestError ? error.status : "unknown", sent, error);
+    }
   }
 
   close(): Promise<void> {
@@ -299,13 +328,14 @@ export class LocalPeer {
     const endpoint = this.#endpoint(to);
     const encoded = frame(request);
     if (this.#outgoing >= MAX_OUTGOING_REQUESTS || this.#connections.size + this.#dialing >= MAX_CONNECTIONS) {
-      return Promise.reject(new Error("Local agent connection limit reached"));
+      return Promise.reject(new RequestError("not-sent", "Local agent connection limit reached"));
     }
     this.#outgoing++;
     this.#dialing++;
     return new Promise<Response>((resolveRequest, rejectRequest) => {
       let connection: IpcConnection | undefined;
       let settled = false;
+      let sendAttempted = false;
       const finish = (error: unknown, response?: Response): void => {
         if (settled) return;
         settled = true;
@@ -316,7 +346,7 @@ export class LocalPeer {
           this.#connections.delete(connection);
           connection.destroy();
         }
-        if (error) rejectRequest(error);
+        if (error) rejectRequest(error instanceof RequestError ? error : new RequestError(sendAttempted ? "unknown" : "not-sent", error));
         else resolveRequest(response!);
       };
       const cancel = (): void => finish(new Error("Local agent closed before receiving a response"));
@@ -334,6 +364,9 @@ export class LocalPeer {
             try { finish(null, this.#validateResponse(parse(line), request)); }
             catch (error) { finish(error); }
           }, reason => finish(new Error(reason ?? "Peer closed without a response")));
+          // Native send(false) can mean congestion with queued bytes, not an
+          // absence proof. After invoking send, any unconfirmed result is unknown.
+          sendAttempted = true;
           if (!connected.send(encoded)) finish(new Error("Peer connection is closed or congested"));
         } catch (error) { finish(error); }
       }, error => { this.#dialing--; finish(error); });
@@ -349,7 +382,7 @@ export class LocalPeer {
     }
     if (value.kind === "error") {
       if (typeof value.error !== "string" || !value.error) throw new Error("Malformed peer rejection");
-      throw new Error(`Peer rejected request: ${value.error}`);
+      throw new RequestError("rejected", `Peer rejected request: ${value.error}`);
     }
     if (request.kind === "ping" && value.kind === "pong") {
       validateInfo(value.info);
@@ -405,13 +438,14 @@ export class LocalPeer {
           throw new Error("Unexpected message sender or receiver");
         }
         const messageId = message.messageId;
-        await this.#onMessage(message);
+        const disposition = await this.#onMessage(message);
+        if (disposition !== "accepted" && disposition !== "duplicate") throw new Error("Invalid receiving callback disposition");
         if (this.#closed || connection.closed) return;
         response = {
           version: PROTOCOL_VERSION, projectId: this.#projectId, kind: "receipt", from: this.agentId, to: sender,
           receipt: {
             projectId: this.#projectId, messageId, from: this.agentId, to: sender,
-            accepted: true, duplicate: false, receivedAt: new Date().toISOString(),
+            accepted: true, duplicate: disposition === "duplicate", receivedAt: new Date().toISOString(),
           },
         };
       } else {

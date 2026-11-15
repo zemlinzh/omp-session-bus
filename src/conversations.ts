@@ -8,6 +8,8 @@ import {
   newMessageId,
   validateMessage,
   type AgentMessage,
+  type MessageReceipt,
+  type DeliveryStatus,
 } from "./protocol.js";
 
 export const MAX_ACTIVE_CONVERSATIONS = 128;
@@ -15,6 +17,15 @@ export const MAX_PENDING_REQUESTS = 64;
 export const MAX_CLOSED_CONVERSATIONS = 256;
 
 type ConversationStatus = "awaiting-reply" | "needs-reply" | "closed";
+
+export interface DeliveryAttempt {
+  message: AgentMessage;
+  attempt: 1;
+  status: DeliveryStatus | "sending" | "reply-observed";
+  replyObserved: boolean;
+  receipt?: MessageReceipt;
+  error?: string;
+}
 
 interface Conversation {
   conversationId: string;
@@ -25,6 +36,7 @@ interface Conversation {
   lastMessageId: string;
   messageIds: string[];
   incomingCloseId?: string;
+  deliveries: DeliveryAttempt[];
 }
 
 interface SeenMessage {
@@ -64,7 +76,7 @@ export class ConversationBook {
     if (!PROJECT_ID_PATTERN.test(projectId)) throw new Error("Invalid project identity");
   }
 
-  start(to: string, text: string, maxTurns = DEFAULT_MAX_TURNS): AgentMessage {
+  start(to: string, text: string, maxTurns = DEFAULT_MAX_TURNS, beforeSend?: (message: AgentMessage) => void): AgentMessage {
     const message: AgentMessage = {
       version: PROTOCOL_VERSION,
       projectId: this.projectId,
@@ -81,15 +93,21 @@ export class ConversationBook {
     };
     validateMessage(message);
     this.requireConversationCapacity();
+    beforeSend?.(message);
     const conversation = this.addConversation(message, "awaiting-reply", to);
     this.record(conversation, message);
+    this.recordOutgoing(conversation, message);
     return message;
   }
 
-  receive(message: AgentMessage, beforeAccept?: () => void): "request" | "terminal" | "duplicate" {
+  validateIncoming(message: AgentMessage): void {
     validateMessage(message);
     if (message.to !== this.agentId) throw new Error("Message is addressed to another agent");
     if (message.projectId !== this.projectId) throw new Error("Message belongs to another project");
+  }
+
+  receive(message: AgentMessage, beforeAccept?: () => void): "request" | "terminal" | "duplicate" {
+    this.validateIncoming(message);
 
     const seen = this.seen.get(message.messageId);
     if (seen) {
@@ -135,6 +153,11 @@ export class ConversationBook {
     if (message.turn !== conversation.turn + 1) throw new Error("Reply turn is not consecutive");
     if (!message.finished) this.requirePendingCapacity();
     beforeAccept?.();
+    const outgoing = conversation.deliveries.find(item => item.message.messageId === message.inReplyTo);
+    if (outgoing) {
+      outgoing.replyObserved = true;
+      if (outgoing.status === "unknown") outgoing.status = "reply-observed";
+    }
 
     this.record(conversation, message);
     conversation.lastMessageId = message.messageId;
@@ -148,7 +171,7 @@ export class ConversationBook {
     return "request";
   }
 
-  reply(replyTo: string, text: string, done = false): AgentMessage {
+  reply(replyTo: string, text: string, done = true, beforeSend?: (message: AgentMessage) => void): AgentMessage {
     if (typeof done !== "boolean") throw new Error("Reply done flag must be boolean");
     const incoming = this.pendingMessages.get(replyTo);
     if (!incoming) throw new Error("Reply ID is not a pending incoming request");
@@ -172,7 +195,9 @@ export class ConversationBook {
       finished: done || turn === conversation.maxTurns,
     };
     validateMessage(message);
+    beforeSend?.(message);
     this.record(conversation, message);
+    this.recordOutgoing(conversation, message);
     this.pendingMessages.delete(replyTo);
     conversation.lastMessageId = message.messageId;
     conversation.turn = message.turn;
@@ -200,13 +225,44 @@ export class ConversationBook {
     };
     validateMessage(message);
     this.record(conversation, message);
+    this.recordOutgoing(conversation, message);
     this.closeConversation(conversation);
     return message;
   }
 
-  fail(conversationId: string): void {
-    const conversation = this.conversations.get(conversationId);
-    if (conversation) this.closeConversation(conversation);
+
+  settleDelivery(message: AgentMessage, status: DeliveryStatus, receipt?: MessageReceipt, error?: string): void {
+    const conversation = this.conversations.get(message.conversationId);
+    const attempt = conversation?.deliveries.find(item => item.message.messageId === message.messageId);
+    if (!conversation || !attempt || fingerprint(attempt.message) !== fingerprint(message)) return;
+    attempt.status = status === "unknown" && attempt.replyObserved ? "reply-observed" : status;
+    attempt.receipt = receipt ? { ...receipt } : undefined;
+    attempt.error = error;
+    // Only a proven rejection/non-send of the current outgoing turn can close
+    // a wait. Unknown ACKs never revoke a newer reply right or cancellation.
+    if ((status === "not-sent" || status === "rejected") && !attempt.replyObserved &&
+      conversation.status === "awaiting-reply" && conversation.lastMessageId === message.messageId && conversation.turn === message.turn) {
+      this.closeConversation(conversation);
+    }
+  }
+
+  delivery(conversationId: string): DeliveryAttempt | undefined {
+    const attempt = this.conversations.get(conversationId)?.deliveries.at(-1);
+    return attempt ? this.copyDelivery(attempt) : undefined;
+  }
+
+  deliveries(): DeliveryAttempt[] {
+    return Array.from(this.conversations.values()).flatMap(conversation => conversation.deliveries.map(attempt => this.copyDelivery(attempt)));
+  }
+
+  private copyDelivery(attempt: DeliveryAttempt): DeliveryAttempt {
+    return { ...attempt, message: { ...attempt.message }, receipt: attempt.receipt ? { ...attempt.receipt } : undefined };
+  }
+
+  private recordOutgoing(conversation: Conversation, message: AgentMessage): void {
+    // Existing active/closed conversation and turn limits bound these records.
+    // No retry API or durable outbox is introduced.
+    conversation.deliveries.push({ message: { ...message }, attempt: 1, status: "sending", replyObserved: false });
   }
 
   hasPendingMessage(messageId: string): boolean {
@@ -261,6 +317,7 @@ export class ConversationBook {
       maxTurns: message.maxTurns,
       lastMessageId: message.messageId,
       messageIds: [],
+      deliveries: [],
     };
     this.conversations.set(conversation.conversationId, conversation);
     this.activeCount++;

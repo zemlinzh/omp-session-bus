@@ -44,10 +44,7 @@ function fixture(book = new ConversationBook(B, PROJECT)) {
 }
 
 function accept(book: ConversationBook, inbox: BatchInbox, message: AgentMessage) {
-  const result = book.receive(message);
-  if (message.kind === "close") inbox.settleRequests();
-  else if (result !== "duplicate") inbox.receive(message, result === "request");
-  return result;
+  return inbox.accept(book, message);
 }
 
 describe("BatchInbox correlated consumer batches", () => {
@@ -70,7 +67,7 @@ describe("BatchInbox correlated consumer batches", () => {
     }
     expect(wakes).toHaveLength(1);
     expect(inbox.isWakePending(wakes[0]!)).toBe(true);
-    expect(inbox.status()).toEqual({ unread: 20, activeBatch: null, wakePending: true, admissionError: null });
+    expect(inbox.status()).toEqual({ unread: 20, laterUnread: 0, activeBatch: null, wakePending: true, admissionError: null });
     const page = inbox.read();
     expect(page.total).toBe(20);
     expect(page.highWatermark).toBe(20);
@@ -94,7 +91,7 @@ describe("BatchInbox correlated consumer batches", () => {
     }
     inbox.settleRequests();
     expect(inbox.read(page.batchId).entries.every(entry => !entry.requiresReply)).toBe(true);
-    expect(inbox.complete(page.batchId)).toEqual({ batchId: page.batchId, consumed: 20, remaining: 0 });
+    expect(inbox.complete(page.batchId)).toMatchObject({ batchId: page.batchId, highWatermark: 20, consumed: 20, remaining: 0, currentUnread: 0, replayed: false });
     expect(inbox.status().unread).toBe(0);
     expect(wakes).toHaveLength(1);
   });
@@ -111,7 +108,7 @@ describe("BatchInbox correlated consumer batches", () => {
     const later = terminal("Arrived while handling the first batch");
     inbox.receive(later, false);
     expect(wakes).toHaveLength(1);
-    expect(inbox.read()).toEqual(first);
+    expect(inbox.read()).toEqual({ ...first, laterUnread: 1 });
     expect(inbox.status().activeBatch).toEqual({ batchId: first.batchId, highWatermark: 70, total: 70, read: 32 });
     expect(() => inbox.complete(first.batchId)).toThrow(/read|page/i);
     const second = inbox.read(first.batchId, first.nextOffset!);
@@ -123,14 +120,14 @@ describe("BatchInbox correlated consumer batches", () => {
     expect(last.entries).toHaveLength(6);
     expect(last.nextOffset).toBeNull();
     expect([...first.entries, ...second.entries, ...last.entries].map(entry => entry.message)).toEqual(originals);
-    expect(inbox.complete(first.batchId)).toEqual({ batchId: first.batchId, consumed: 70, remaining: 1 });
+    expect(inbox.complete(first.batchId)).toMatchObject({ batchId: first.batchId, highWatermark: 70, consumed: 70, remaining: 1, replayed: false });
     expect(wakes).toHaveLength(2);
     expect(wakes[1]).not.toBe(wakes[0]);
     const next = inbox.read();
     expect(next.batchId).not.toBe(first.batchId);
     expect(next.highWatermark).toBe(71);
     expect(next.entries).toEqual([{ sequence: 71, message: later, requiresReply: false }]);
-    expect(() => inbox.complete(first.batchId)).toThrow(/batch/i);
+    expect(inbox.complete(first.batchId)).toMatchObject({ consumed: 70, remaining: 1, currentUnread: 1, replayed: true });
     expect(inbox.status().activeBatch?.batchId).toBe(next.batchId);
     expect(inbox.complete(next.batchId).consumed).toBe(1);
   });
@@ -158,17 +155,17 @@ describe("BatchInbox correlated consumer batches", () => {
     expect(inbox.status()).toEqual(reading);
     expect(inbox.complete(page.batchId).consumed).toBe(1);
     expect(() => inbox.read(page.batchId)).toThrow(/batch/i);
-    expect(() => inbox.complete(page.batchId)).toThrow(/batch/i);
+    expect(inbox.complete(page.batchId)).toMatchObject({ consumed: 1, remaining: 0, replayed: true });
     expect(inbox.status().activeBatch).toBeNull();
   });
 
-  test("empty batches have unique IDs and can be completed only once", () => {
+  test("empty batches have unique IDs and repeat completion returns its exact receipt", () => {
     const { inbox, wakes } = fixture();
     const first = inbox.read();
-    expect(first).toEqual({ batchId: first.batchId, highWatermark: 0, total: 0, offset: 0, nextOffset: null, entries: [] });
+    expect(first).toEqual({ batchId: first.batchId, highWatermark: 0, total: 0, offset: 0, nextOffset: null, entries: [], laterUnread: 0 });
     expect(inbox.read()).toEqual(first);
-    expect(inbox.complete(first.batchId)).toEqual({ batchId: first.batchId, consumed: 0, remaining: 0 });
-    expect(() => inbox.complete(first.batchId)).toThrow(/batch/i);
+    expect(inbox.complete(first.batchId)).toMatchObject({ batchId: first.batchId, highWatermark: 0, consumed: 0, remaining: 0, replayed: false });
+    expect(inbox.complete(first.batchId)).toMatchObject({ batchId: first.batchId, consumed: 0, remaining: 0, replayed: true });
     const second = inbox.read();
     expect(second.batchId).not.toBe(first.batchId);
     expect(wakes).toEqual([]);
@@ -181,13 +178,13 @@ describe("BatchInbox correlated consumer batches", () => {
     const request = peer.start(B, "Discuss in multiple turns", 6);
     accept(book, inbox, request);
     const first = inbox.read();
-    const response = book.reply(request.messageId, "First formal response");
+    const response = book.reply(request.messageId, "First formal response", false);
     peer.receive(response);
-    const followup = peer.reply(response.messageId, "The correlated follow-up");
+    const followup = peer.reply(response.messageId, "The correlated follow-up", false);
     expect(accept(book, inbox, followup)).toBe("request");
     inbox.settleRequests();
     expect(inbox.read(first.batchId).entries).toEqual([{ sequence: 1, message: request, requiresReply: false }]);
-    expect(inbox.complete(first.batchId)).toEqual({ batchId: first.batchId, consumed: 1, remaining: 1 });
+    expect(inbox.complete(first.batchId)).toMatchObject({ batchId: first.batchId, consumed: 1, remaining: 1, replayed: false });
     expect(wakes).toHaveLength(2);
     const second = inbox.read();
     expect(second.batchId).not.toBe(first.batchId);
@@ -280,6 +277,47 @@ describe("BatchInbox correlated consumer batches", () => {
     inbox.receive(nextMessage, false);
     expect(inbox.read().entries).toEqual([{ sequence: 257, message: nextMessage, requiresReply: false }]);
   });
+
+  test("retained settled requests cannot revive after book tombstone eviction", () => {
+    const { inbox, book } = fixture();
+    const sender = new ConversationBook(A, PROJECT);
+    const original = sender.start(B, "Retain the original task");
+    expect(accept(book, inbox, original)).toBe("request");
+    const page = inbox.read();
+    book.reply(original.messageId, "One final");
+    for (let index = 0; index < 257; index++) book.stop(book.start(A, `Unrelated ${index}`).conversationId);
+    expect(book.list().some(item => item.conversationId === original.conversationId)).toBe(false);
+    const before = book.list();
+    expect(accept(book, inbox, { ...original })).toBe("duplicate");
+    expect(() => accept(book, inbox, { ...original, text: "Changed task" })).toThrow(/envelope|reused/);
+    expect(book.list()).toEqual(before);
+    expect(book.pending()).toEqual([]);
+    expect(inbox.read(page.batchId).entries).toEqual([{ sequence: 1, message: original, requiresReply: false }]);
+    expect(inbox.complete(page.batchId).consumed).toBe(1);
+  });
+
+  test("completion replay preserves original receipt and separates current later unread", () => {
+    const { inbox } = fixture();
+    const empty = inbox.read();
+    inbox.receive(terminal("Later final"), false);
+    expect(inbox.read().laterUnread).toBe(1);
+    expect(inbox.status().laterUnread).toBe(1);
+    const receipt = inbox.complete(empty.batchId);
+    expect(receipt).toMatchObject({ batchId: empty.batchId, highWatermark: 0, consumed: 0, remaining: 1, currentUnread: 1, replayed: false });
+    inbox.receive(terminal("Another final"), false);
+    expect(inbox.complete(empty.batchId)).toEqual({ ...receipt, currentUnread: 2, replayed: true });
+    expect(inbox.read().total).toBe(2);
+    expect(() => inbox.complete("unknown")).toThrow(/batch/);
+    expect(() => fixture().inbox.complete(empty.batchId)).toThrow(/batch/);
+  });
+
+  test("completion receipts are bounded without making unknown IDs succeed", () => {
+    const { inbox } = fixture();
+    const first = inbox.read();
+    inbox.complete(first.batchId);
+    for (let index = 0; index < 256; index++) inbox.complete(inbox.read().batchId);
+    expect(() => inbox.complete(first.batchId)).toThrow(/batch/);
+  });
 });
 
 describe("BatchInbox cancellation and request settlement", () => {
@@ -337,10 +375,10 @@ describe("BatchInbox cancellation and request settlement", () => {
     const page = inbox.read();
     const deferredRequest = peer.start(B, "Arrived after the first read");
     accept(book, inbox, deferredRequest);
-    book.fail(deferredRequest.conversationId);
+    book.stop(deferredRequest.conversationId);
     inbox.settleRequests();
     expect(inbox.read(page.batchId)).toEqual(page);
-    expect(inbox.complete(page.batchId)).toEqual({ batchId: page.batchId, consumed: 1, remaining: 0 });
+    expect(inbox.complete(page.batchId)).toMatchObject({ batchId: page.batchId, consumed: 1, remaining: 0, replayed: false });
     expect(wakes).toHaveLength(1);
   });
 
@@ -506,7 +544,7 @@ describe("BatchInbox asynchronous wake admission", () => {
     inbox.receive(terminal("Deferred old-session final"), false);
     inbox.dispose();
     expect(book.pending()).toEqual([request]);
-    expect(inbox.status()).toEqual({ unread: 0, activeBatch: null, wakePending: false, admissionError: null });
+    expect(inbox.status()).toEqual({ unread: 0, laterUnread: 0, activeBatch: null, wakePending: false, admissionError: null });
     expect(() => inbox.complete(page.batchId)).toThrow(/disposed/i);
     inbox.settleRequests();
     expect(book.pending()).toEqual([request]);
@@ -542,6 +580,6 @@ describe("BatchInbox asynchronous wake admission", () => {
     expect(admitted).toEqual([]);
     expect(errors).toEqual([]);
     expect(wakes).toHaveLength(1);
-    expect(inbox.status()).toEqual({ unread: 0, activeBatch: null, wakePending: false, admissionError: null });
+    expect(inbox.status()).toEqual({ unread: 0, laterUnread: 0, activeBatch: null, wakePending: false, admissionError: null });
   });
 });

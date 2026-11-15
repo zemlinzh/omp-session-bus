@@ -180,6 +180,56 @@ describe("ConversationBook alternating formal replies", () => {
     expect(a.pending()).toEqual([]);
     expect(state(a, request.conversationId)?.status).toBe("awaiting-reply");
   });
+
+  test("ordinary tasks retain the original reply right until one default-final response", () => {
+    const a = new ConversationBook(A, PROJECT_A);
+    const b = new ConversationBook(B, PROJECT_A);
+    const request = a.start(B, "Complete the task and return once");
+    b.receive(request);
+    expect(b.pending()).toEqual([request]);
+    const final = b.reply(request.messageId, "Completed substantive result");
+    expect(final.finished).toBe(true);
+    expect(a.receive(final)).toBe("terminal");
+    expect(b.pending()).toEqual([]);
+    expect(() => b.reply(request.messageId, "Another result")).toThrow(/pending/);
+  });
+
+  test("old unknown or rejected delivery cannot close a newer correlated pending reply", () => {
+    for (const outcome of ["unknown", "rejected", "not-sent"] as const) {
+      const a = new ConversationBook(A, PROJECT_A);
+      const b = new ConversationBook(B, PROJECT_A);
+      const request = a.start(B, "Original request");
+      b.receive(request);
+      const continuation = b.reply(request.messageId, "Substantive question", false);
+      a.receive(continuation);
+      a.settleDelivery(request, outcome, undefined, "Old ACK failure");
+      expect(a.pending()).toEqual([continuation]);
+      expect(state(a, request.conversationId)?.status).toBe("needs-reply");
+      expect(a.reply(continuation.messageId, "Final response").finished).toBe(true);
+    }
+  });
+
+  test("unknown delivery retains exact intent and still accepts a late reply", () => {
+    const a = new ConversationBook(A, PROJECT_A);
+    const request = a.start(B, "Exact unknown intent");
+    a.settleDelivery(request, "unknown", undefined, "ACK timed out");
+    expect(a.delivery(request.conversationId)).toMatchObject({ message: request, attempt: 1, status: "unknown", error: "ACK timed out" });
+    a.delivery(request.conversationId)!.message.text = "Mutated display";
+    expect(a.delivery(request.conversationId)?.message.text).toBe("Exact unknown intent");
+    expect(a.receive(formalReply(request))).toBe("request");
+    expect(a.delivery(request.conversationId)?.status).toBe("reply-observed");
+  });
+
+  test("confirmed refusal closes only the expected outgoing turn and retains its attempt", () => {
+    for (const outcome of ["not-sent", "rejected"] as const) {
+      const a = new ConversationBook(A, PROJECT_A);
+      const request = a.start(B, "Refused intent");
+      a.settleDelivery(request, outcome, undefined, "Refused");
+      expect(state(a, request.conversationId)?.status).toBe("closed");
+      expect(a.delivery(request.conversationId)).toMatchObject({ message: request, status: outcome, attempt: 1 });
+      expect(() => a.receive(formalReply(request))).toThrow(/closed/);
+    }
+  });
 });
 
 describe("ConversationBook concurrent correlation", () => {
@@ -192,19 +242,19 @@ describe("ConversationBook concurrent correlation", () => {
     b.receive(second);
     expect(b.pending().map(message => message.messageId)).toEqual([first.messageId, second.messageId]);
 
-    const secondReply = b.reply(second.messageId, "Answer second first");
+    const secondReply = b.reply(second.messageId, "Answer second first", false);
     expect(b.pending().map(message => message.messageId)).toEqual([first.messageId]);
     expect(a.receive(secondReply)).toBe("request");
-    const firstReply = b.reply(first.messageId, "Answer first second");
+    const firstReply = b.reply(first.messageId, "Answer first second", false);
     expect(a.receive(firstReply)).toBe("request");
     expect(a.pending().map(message => message.messageId)).toEqual([secondReply.messageId, firstReply.messageId]);
 
-    const firstFollowUp = a.reply(firstReply.messageId, "Follow first explicitly");
+    const firstFollowUp = a.reply(firstReply.messageId, "Follow first explicitly", false);
     expect(firstFollowUp.conversationId).toBe(first.conversationId);
     expect(firstFollowUp.inReplyTo).toBe(firstReply.messageId);
     expect(firstFollowUp.maxTurns).toBe(4);
     expect(a.pending().map(message => message.messageId)).toEqual([secondReply.messageId]);
-    const secondFollowUp = a.reply(secondReply.messageId, "Follow second explicitly");
+    const secondFollowUp = a.reply(secondReply.messageId, "Follow second explicitly", false);
     expect(secondFollowUp.conversationId).toBe(second.conversationId);
     expect(secondFollowUp.inReplyTo).toBe(secondReply.messageId);
     expect(secondFollowUp.maxTurns).toBe(6);
@@ -307,7 +357,7 @@ describe("ConversationBook duplicate and mutation handling", () => {
     expect(b.receive(request)).toBe("request");
     expect(b.receive({ ...request })).toBe("duplicate");
     expect(b.pending()).toHaveLength(1);
-    const reply = b.reply(request.messageId, "Response");
+    const reply = b.reply(request.messageId, "Response", false);
     expect(b.receive({ ...request })).toBe("duplicate");
     expect(b.pending()).toEqual([]);
     expect(a.receive(reply)).toBe("request");
@@ -402,7 +452,7 @@ describe("ConversationBook termination", () => {
     const b = new ConversationBook(B, PROJECT_A);
     const request = a.start(B, "Question");
     b.receive(request);
-    const inFlight = b.reply(request.messageId, "Already on the wire");
+    const inFlight = b.reply(request.messageId, "Already on the wire", false);
     const close = a.stop(request.conversationId)!;
     expect(close.inReplyTo).toBe(request.messageId);
     expect(close.turn).toBe(0);
@@ -452,26 +502,6 @@ describe("ConversationBook termination", () => {
     expect(b.pending().map(message => message.messageId)).toEqual([other.messageId]);
   });
 
-  test("delivery failure closes outgoing waits and incoming work without retry or revival", () => {
-    const a = new ConversationBook(A, PROJECT_A);
-    const b = new ConversationBook(B, PROJECT_A);
-    const request = a.start(B, "Question");
-    b.receive(request);
-    a.fail(request.conversationId);
-    b.fail(request.conversationId);
-    a.fail(request.conversationId);
-    a.fail(newConversationId());
-    expect(a.pending()).toEqual([]);
-    expect(b.pending()).toEqual([]);
-    expect(a.stop(request.conversationId)).toBeNull();
-    expect(b.stop(request.conversationId)).toBeNull();
-    expect(() => a.receive(formalReply(request))).toThrow();
-    expect(() => b.reply(request.messageId, "Cannot continue")).toThrow();
-    expect(b.receive({ ...request })).toBe("duplicate");
-    expect(() => b.receive({ ...request, messageId: newMessageId() })).toThrow();
-    expect(state(a, request.conversationId)?.status).toBe("closed");
-    expect(state(b, request.conversationId)?.status).toBe("closed");
-  });
 
   test("closeAll closes every open thread and does not re-emit terminal conversations", () => {
     const a = new ConversationBook(A, PROJECT_A);
@@ -483,7 +513,7 @@ describe("ConversationBook termination", () => {
     b.receive(second);
     a.receive(incoming);
     const stopped = a.start(B, "Already stopped");
-    a.fail(stopped.conversationId);
+    a.stop(stopped.conversationId);
     const closes = a.closeAll("Session ending");
     expect(closes.map(message => message.conversationId).sort()).toEqual([
       first.conversationId, second.conversationId, incoming.conversationId,
@@ -572,7 +602,7 @@ describe("ConversationBook bounded retained work", () => {
     const a = new ConversationBook(A, PROJECT_A);
     for (let index = 0; index < MAX_CLOSED_CONVERSATIONS; index++) {
       const request = a.start(B, "Terminal history");
-      a.fail(request.conversationId);
+      a.stop(request.conversationId);
     }
     const live: AgentMessage[] = [];
     for (let index = 0; index < MAX_ACTIVE_CONVERSATIONS; index++) live.push(a.start(B, "Live request"));

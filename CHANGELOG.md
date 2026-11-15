@@ -1,5 +1,23 @@
 # Changelog
 
+## 3.0.0
+
+### Breaking changes
+
+- Keep `session_inbox` read/complete, but require `action`, `batchId` and `offset` on every wire call. Initial/current read uses `batchId:null,offset:null`; paging uses the exact returned ID and next offset; complete uses the exact ID and `offset:null`. The shared schema/decoder converts only explicit null to canonical internal omission. Migrate omitted-field callers; blank IDs, guessed IDs and complete offset zero are not aliases.
+- Make omitted `session_reply.done` final by default across model and terminal paths. Explicit `done:false` continues substantive dialogue. Plain `/session-reply` is final; `--continue` replaces the removed `--done` flag. Unknown leading flags are rejected.
+- Ordinary delegated work retains its original request until one substantive final handoff. Interim receipt acknowledgments, progress conversations and automatic reminder/resend workflows are not introduced.
+
+### Fixed
+
+- Use one required-nullable inbox parameter schema and pure decoder instead of relying on a host retaining `strict:false` or deleting optional null placeholders. Keep exact batch/page/pending-request guards and explicitly complete empty stable batches.
+- Reconcile retained replay identity and receiving conversation state at one acceptance boundary; derive wake/log side effects after acceptance without discarding accepted readable content.
+- Preserve exact delivery attempts and distinguish acceptance, confirmed rejection and unknown outcomes. Fence late delivery results by their original message and mailbox epoch so they cannot undo a newer reply or update a replacement session's state.
+- Retain bounded same-epoch completion receipts so explicit repeat completion of an exact batch does not consume later arrivals or imply repeated business execution.
+- Prevent an older same-mailbox ACK outcome from overwriting the footer for a newer reply or cancellation; keep exact attempt and receipt evidence independently recorded.
+
+The required-nullable contract still requires the final external tool exporter to preserve nullability. An inaccessible exporter that emits nonnullable required fields is not fixed by installing this package; RPC strict-metadata loss is a separate host defect. No installed SDK or global provider configuration is changed by this release. Restart participating terminals after updating, migrate raw/device/model callers and copy new live addresses; do not clear unrelated user steering or recovery queues. This remains same-user/project-scoped live delivery, not durable outbox, cross-restart mailbox or exactly-once business execution. Historical verification below is not evidence that 3.0.0 has passed.
+
 ## 2.1.0
 
 ### Fixed

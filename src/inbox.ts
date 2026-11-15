@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { AgentMessage } from "./protocol.js";
+import type { ConversationBook } from "./conversations.js";
 
 const MAX_RETAINED = 256;
 const MAX_PAGE_ENTRIES = 32;
@@ -18,13 +19,24 @@ export interface InboxPage {
   offset: number;
   nextOffset: number | null;
   entries: InboxEntry[];
+  laterUnread: number;
 }
 
 export interface InboxStatus {
   unread: number;
+  laterUnread: number;
   activeBatch: { batchId: string; highWatermark: number; total: number; read: number } | null;
   wakePending: boolean;
   admissionError: string | null;
+}
+
+export interface InboxCompletion {
+  batchId: string;
+  highWatermark: number;
+  consumed: number;
+  remaining: number;
+  currentUnread: number;
+  replayed: boolean;
 }
 
 interface InboxOptions {
@@ -61,6 +73,7 @@ function fingerprint(message: AgentMessage): string {
 export class BatchInbox {
   private readonly retained = new Map<string, RetainedEntry>();
   private readonly seen = new Map<string, string>();
+  private readonly completed = new Map<string, Omit<InboxCompletion, "currentUnread" | "replayed">>();
   private sequence = 0;
   private activeBatch: Batch | null = null;
   private wakeId: string | null = null;
@@ -75,32 +88,51 @@ export class BatchInbox {
     if (this.retained.size >= MAX_RETAINED) throw new Error("Inbox capacity reached (256 retained entries)");
   }
 
+  /** Retained-ID classification precedes any conversation mutation. */
+  accept(book: ConversationBook, message: AgentMessage): "request" | "terminal" | "duplicate" {
+    this.requireActive();
+    book.validateIncoming(message);
+    const digest = fingerprint(message);
+    if (this.isDuplicate(message, digest)) return "duplicate";
+    let entry: RetainedEntry | undefined;
+    const outcome = book.receive(message, () => { entry = this.prepareEntry(message, digest); });
+    if (outcome === "duplicate") return outcome;
+    if (message.kind === "close") this.settleRequests();
+    else this.commitEntry(entry!, outcome === "request");
+    return outcome;
+  }
+
   receive(message: AgentMessage, requiresReply: boolean): void {
     this.requireActive();
-    // Close controls carry no substantive work. The book applies cancellation
-    // first; settlement only retires reply-required notifications.
     if (message.kind === "close") {
       this.settleRequests();
       return;
     }
     const digest = fingerprint(message);
+    if (this.isDuplicate(message, digest)) return;
+    this.commitEntry(this.prepareEntry(message, digest), requiresReply);
+  }
+
+  private isDuplicate(message: AgentMessage, digest: string): boolean {
     const previous = this.retained.get(message.messageId)?.fingerprint ?? this.seen.get(message.messageId);
-    if (previous !== undefined) {
-      if (previous !== digest) throw new Error("Message ID was reused with a different inbox envelope");
-      return;
-    }
+    if (previous === undefined) return false;
+    if (previous !== digest) throw new Error("Message ID was reused with a different inbox envelope");
+    return true;
+  }
+
+  private prepareEntry(message: AgentMessage, digest: string): RetainedEntry {
     this.ensureCapacity();
-    const entry: InboxEntry = { sequence: ++this.sequence, message: { ...message }, requiresReply };
-    // `false` is one byte longer than `true`: settling a request must never move
-    // a page boundary or make a previously bounded page exceed its byte budget.
-    this.retained.set(message.messageId, {
-      ...entry,
-      fingerprint: digest,
-      encodedBytes: Buffer.byteLength(JSON.stringify({ ...entry, requiresReply: false }), "utf8"),
-    });
-    this.seen.set(message.messageId, digest);
-    // The ConversationBook owns full correlation/replay validation. Keep only
-    // bounded recent digests here, in addition to all retained member digests.
+    const entry: RetainedEntry = { sequence: this.sequence + 1, message: { ...message }, requiresReply: false, fingerprint: digest, encodedBytes: 0 };
+    // false is longer than true, so settlement cannot shift encoded page bounds.
+    entry.encodedBytes = Buffer.byteLength(JSON.stringify({ sequence: entry.sequence, message: entry.message, requiresReply: false }), "utf8");
+    return entry;
+  }
+
+  private commitEntry(entry: RetainedEntry, requiresReply: boolean): void {
+    entry.requiresReply = requiresReply;
+    this.sequence = entry.sequence;
+    this.retained.set(entry.message.messageId, entry);
+    this.seen.set(entry.message.messageId, entry.fingerprint);
     if (this.seen.size > MAX_RETAINED) this.seen.delete(this.seen.keys().next().value!);
     this.scheduleWake();
   }
@@ -142,13 +174,16 @@ export class BatchInbox {
       offset,
       nextOffset: end < batch.entries.length ? end : null,
       entries,
+      laterUnread: this.laterUnread(batch),
     };
   }
 
-  complete(batchId: string): { batchId: string; consumed: number; remaining: number } {
+  complete(batchId: string): InboxCompletion {
     this.requireActive();
+    const completed = this.completed.get(batchId);
+    if (completed) return { ...completed, currentUnread: this.retained.size, replayed: true };
     const batch = this.activeBatch;
-    if (!batch || batch.batchId !== batchId) throw new Error("Unknown or completed inbox batch ID");
+    if (!batch || batch.batchId !== batchId) throw new Error("Unknown inbox batch ID");
     if (batch.read.size !== batch.entries.length) throw new Error("Read every inbox page before completing the batch");
     if (batch.entries.some(entry => entry.requiresReply && this.options.isPending(entry.message.messageId))) {
       throw new Error("Inbox batch still has pending formal replies");
@@ -158,8 +193,11 @@ export class BatchInbox {
     this.cancelOwnWake();
     this.settleRequests();
     const remaining = this.retained.size;
+    const receipt = { batchId, highWatermark: batch.highWatermark, consumed: batch.entries.length, remaining };
+    this.completed.set(batchId, receipt);
+    if (this.completed.size > MAX_RETAINED) this.completed.delete(this.completed.keys().next().value!);
     this.scheduleWake();
-    return { batchId, consumed: batch.entries.length, remaining };
+    return { ...receipt, currentUnread: remaining, replayed: false };
   }
 
   settleRequests(): void {
@@ -175,6 +213,7 @@ export class BatchInbox {
     const batch = this.activeBatch;
     return {
       unread: this.retained.size,
+      laterUnread: batch ? this.laterUnread(batch) : 0,
       activeBatch: batch ? {
         batchId: batch.batchId,
         highWatermark: batch.highWatermark,
@@ -193,12 +232,19 @@ export class BatchInbox {
     this.cancelOwnWake();
     this.retained.clear();
     this.seen.clear();
+    this.completed.clear();
     this.activeBatch = null;
     this.admissionError = null;
   }
 
   private requireActive(): void {
     if (this.disposed) throw new Error("Inbox is disposed");
+  }
+
+  private laterUnread(batch: Batch): number {
+    let count = 0;
+    for (const entry of this.retained.values()) if (entry.sequence > batch.highWatermark) count++;
+    return count;
   }
 
   private createBatch(): Batch {
@@ -219,6 +265,7 @@ export class BatchInbox {
         total: batch.entries.length,
         offset,
         nextOffset: null,
+        laterUnread: MAX_RETAINED,
         entries: [],
       }), "utf8");
       let end = offset;

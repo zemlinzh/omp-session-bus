@@ -15,7 +15,9 @@ import {
   type AgentMessage,
   type PeerInfo,
 } from "../src/protocol.js";
-import { LocalPeer } from "../src/transport.js";
+import { DeliveryError, LocalPeer } from "../src/transport.js";
+import { ConversationBook } from "../src/conversations.js";
+import { BatchInbox } from "../src/inbox.js";
 
 type FixtureEvent = { type: string; info?: PeerInfo; message?: AgentMessage; id?: number; result?: unknown; error?: string };
 
@@ -164,7 +166,7 @@ async function local(rootDir: string, projectId = PROJECT_ID): Promise<LocalPeer
     rootDir,
     metadata: { cwd: rootDir, sessionId: "parent-session", projectId, projectName: PROJECT_NAME },
     getState: () => "idle",
-    onMessage: () => undefined,
+    onMessage: () => "accepted",
   });
   peers.push(peer);
   endpoints.add(ipcEndpoint(namespace(rootDir, projectId), peer.agentId));
@@ -326,11 +328,11 @@ describe("native local peer transport across independent processes", () => {
     const metadata = { cwd: rootDir, sessionId: "invalid-scope-session", projectId: PROJECT_ID, projectName: PROJECT_NAME };
     for (const projectId of ["", "project-a", "../foreign-project"]) {
       await expect(LocalPeer.start({
-        rootDir, metadata: { ...metadata, projectId }, getState: () => "idle", onMessage: () => undefined,
+        rootDir, metadata: { ...metadata, projectId }, getState: () => "idle", onMessage: () => "accepted",
       })).rejects.toThrow("metadata");
     }
     await expect(LocalPeer.start({
-      rootDir, metadata: { ...metadata, projectName: " " }, getState: () => "idle", onMessage: () => undefined,
+      rootDir, metadata: { ...metadata, projectName: " " }, getState: () => "idle", onMessage: () => "accepted",
     })).rejects.toThrow("metadata");
     const sender = await local(rootDir);
     const receiver = await child(rootDir);
@@ -757,5 +759,54 @@ describe("POSIX Unix socket behavior", () => {
     await receiver.close();
     expect((await lstat(path)).isSymbolicLink()).toBe(true);
     expect(JSON.parse(await readFile(saved, "utf8")).agentId).toBe(receiver.info.agentId);
+  }, 20_000);
+
+  test("native receipt reports exact duplicate disposition across retained tombstone eviction", async () => {
+    const rootDir = await root();
+    const sender = await local(rootDir);
+    let book: ConversationBook;
+    let inbox: BatchInbox;
+    const receiver = await LocalPeer.start({ rootDir, metadata: { cwd: rootDir, sessionId: "retained", projectId: PROJECT_ID, projectName: PROJECT_NAME }, getState: () => "idle", onMessage: incoming => inbox.accept(book, incoming) === "duplicate" ? "duplicate" : "accepted" });
+    peers.push(receiver);
+    book = new ConversationBook(receiver.agentId, PROJECT_ID);
+    inbox = new BatchInbox({ isPending: id => book.hasPendingMessage(id), enqueueWake: async () => {}, cancelWake: () => {} });
+    try {
+      const original = message(sender.agentId, receiver.agentId, "Original retained task");
+      expect((await sender.send(original)).duplicate).toBe(false);
+      const page = inbox.read();
+      book.reply(original.messageId, "One final result");
+      for (let index = 0; index < 257; index++) book.stop(book.start(sender.agentId, `Closed ${index}`).conversationId);
+      const before = book.list();
+      expect((await sender.send(original)).duplicate).toBe(true);
+      const rejection = await sender.send({ ...original, text: "Changed original" }).catch(error => error);
+      expect(rejection).toBeInstanceOf(DeliveryError);
+      expect(rejection.status).toBe("rejected");
+      expect(rejection.outgoing).toEqual({ ...original, text: "Changed original" });
+      expect(book.list()).toEqual(before);
+      expect(book.pending()).toEqual([]);
+      expect(inbox.read(page.batchId).entries).toEqual([{ sequence: 1, message: original, requiresReply: false }]);
+      expect(inbox.complete(page.batchId).consumed).toBe(1);
+    } finally { inbox.dispose(); }
+  }, 20_000);
+
+  test("native failure classification keeps lost ACK unknown and local preflight definitely not sent", async () => {
+    const rootDir = await root();
+    const sender = await local(rootDir);
+    const held = await child(rootDir, "hold");
+    const original = message(sender.agentId, held.info.agentId, "Unknown accepted intent");
+    const unknown = await sender.send(original).catch(error => error);
+    expect(unknown).toBeInstanceOf(DeliveryError);
+    expect(unknown.status).toBe("unknown");
+    expect(unknown.outgoing).toEqual(original);
+    expect(await held.command("count")).toBe(1);
+    const bad = message(sender.agentId, held.info.agentId, "\u0000".repeat(MAX_TEXT_BYTES));
+    const notSent = await sender.send(bad).catch(error => error);
+    expect(notSent).toBeInstanceOf(DeliveryError);
+    expect(notSent.status).toBe("not-sent");
+    expect(notSent.outgoing).toEqual(bad);
+    expect(await held.command("count")).toBe(1);
+    const rejected = await child(rootDir, "reject");
+    const rejection = await sender.send(message(sender.agentId, rejected.info.agentId)).catch(error => error);
+    expect(rejection.status).toBe("rejected");
   }, 20_000);
 });

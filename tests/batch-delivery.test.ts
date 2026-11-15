@@ -5,6 +5,7 @@ import { ConversationBook } from "../src/conversations.js";
 import { BatchInbox, type InboxEntry, type InboxPage } from "../src/inbox.js";
 import type { AgentMessage } from "../src/protocol.js";
 import { QueuedPeerPrompts, type QueuedPromptHost } from "../src/queued-prompts.js";
+import { decodeInboxArguments } from "../src/inbox-arguments.js";
 
 const LOCAL = "omp-0000000000000001";
 const PEER = "omp-0000000000000002";
@@ -134,10 +135,7 @@ function fixture(host = new BatchHost()) {
   });
 
   const receive = (message: AgentMessage) => {
-    const result = book.receive(message);
-    if (result !== "duplicate" && message.kind !== "close") inbox.receive(message, result === "request");
-    if (message.kind === "close") inbox.settleRequests();
-    return result;
+    return inbox.accept(book, message);
   };
   const request = (text: string, maxTurns = 8) => {
     const message = peer.start(LOCAL, text, maxTurns);
@@ -192,11 +190,12 @@ interface Completion {
 function installBatchConsumer(f: ConsumerFixture, onRead?: (page: InboxPage) => void) {
   const pages: InboxPage[] = [];
   const completions: Completion[] = [];
-  const readSchema = schema({ action: "'read' | 'complete'", "batchId?": "string", "offset?": "number" });
+  const readSchema = schema({ action: "'read' | 'complete'", batchId: "string | null", offset: "number | null" });
   const replySchema = schema({ replyTo: "string", text: "string", done: "boolean" });
   const inboxTool: AgentTool<typeof readSchema> = {
     name: "session_inbox", label: "Inbox", description: "Read or complete one immutable inbox batch", parameters: readSchema,
-    execute: async (_id, args) => {
+    execute: async (_id, raw) => {
+      const args = decodeInboxArguments(raw);
       if (args.action === "read") {
         const page = f.inbox.read(args.batchId, args.offset);
         pages.push(structuredClone(page));
@@ -227,7 +226,7 @@ function installBatchConsumer(f: ConsumerFixture, onRead?: (page: InboxPage) => 
     if (last?.role === "user" && typeof last.content === "string" && last.content.startsWith(WAKE)) {
       entries = [];
       current = undefined;
-      return [call("session_inbox", { action: "read" })];
+      return [call("session_inbox", { action: "read", batchId: null, offset: null })];
     }
     if (last?.role !== "toolResult" || last.isError) return STOP;
     if (last.toolName === "session_inbox") {
@@ -242,9 +241,9 @@ function installBatchConsumer(f: ConsumerFixture, onRead?: (page: InboxPage) => 
       if (pending.length) return pending.map(entry => call("session_reply", {
         replyTo: entry.message.messageId, text: `Exact answer for ${entry.message.text}`, done: true,
       }));
-      return [call("session_inbox", { action: "complete", batchId: result.batchId })];
+      return [call("session_inbox", { action: "complete", batchId: result.batchId, offset: null })];
     }
-    if (last.toolName === "session_reply" && current) return [call("session_inbox", { action: "complete", batchId: current.batchId })];
+    if (last.toolName === "session_reply" && current) return [call("session_inbox", { action: "complete", batchId: current.batchId, offset: null })];
     return STOP;
   };
   return { pages, completions };
@@ -287,7 +286,7 @@ describe("batch inbox delivery through native one-at-a-time Agent queues", () =>
         const batchId = consumer.pages[0].batchId;
         expect(consumer.pages.every(page => page.batchId === batchId && page.total === expected.length && page.highWatermark === expected.length)).toBe(true);
         expect(expected.some(message => message.messageId === batchId || message.conversationId === batchId)).toBe(false);
-        expect(consumer.completions).toEqual([{ batchId, consumed: expected.length, remaining: 0 }]);
+        expect(consumer.completions).toMatchObject([{ batchId, consumed: expected.length, remaining: 0, replayed: false }]);
         expect(f.replies.map(message => message.inReplyTo).sort()).toEqual(expected.filter(message => message.kind === "message").map(message => message.messageId).sort());
         for (const response of f.replies) {
           const original = expected.find(message => message.messageId === response.inReplyTo)!;
@@ -299,7 +298,7 @@ describe("batch inbox delivery through native one-at-a-time Agent queues", () =>
         expect(f.host.agent.state.messages.filter(isWake)).toEqual(admission.messages);
         expect(f.host.providerInputs).toHaveLength(requestCount ? 5 : 3);
         expect(f.host.pending()).toEqual([]);
-        expect(f.inbox.status()).toEqual({ unread: 0, activeBatch: null, wakePending: false, admissionError: null });
+        expect(f.inbox.status()).toEqual({ unread: 0, laterUnread: 0, activeBatch: null, wakePending: false, admissionError: null });
         expect(f.admissionErrors).toEqual([]);
         expectDefaultModes(f.host);
         expectSuccessfulTools(f.host);
@@ -322,19 +321,19 @@ describe("batch inbox delivery through native one-at-a-time Agent queues", () =>
       });
       await f.finishAdmission();
       await f.host.agent.continue();
-      expect(consumer.completions).toEqual([{ batchId: consumer.pages[0].batchId, consumed: 2, remaining: 2 }]);
+      expect(consumer.completions).toMatchObject([{ batchId: consumer.pages[0].batchId, consumed: 2, remaining: 2, replayed: false }]);
       expect(f.host.admissions).toHaveLength(2);
       expect(f.host.pending()).toEqual([]);
       expect(f.inbox.status()).toMatchObject({ unread: 2, activeBatch: null, wakePending: true });
       const oldBatch = consumer.pages[0].batchId;
-      expect(() => f.inbox.complete(oldBatch)).toThrow();
+      expect(f.inbox.complete(oldBatch)).toMatchObject({ batchId: oldBatch, consumed: 2, remaining: 2, currentUnread: 2, replayed: true });
       await f.finishAdmission(1);
       await f.host.agent.continue();
       expect(consumer.pages).toHaveLength(2);
       expect(consumer.pages[1].entries.map(entry => entry.message)).toEqual(later);
       expect(consumer.pages[1].entries.map(entry => entry.sequence)).toEqual([3, 4]);
       expect(consumer.pages[1].batchId).not.toBe(oldBatch);
-      expect(consumer.completions[1]).toEqual({ batchId: consumer.pages[1].batchId, consumed: 2, remaining: 0 });
+      expect(consumer.completions[1]).toMatchObject({ batchId: consumer.pages[1].batchId, consumed: 2, remaining: 0, replayed: false });
       expect(f.host.agent.state.messages.filter(isWake)).toHaveLength(2);
       expect(f.host.providerInputs).toHaveLength(8);
       expect(f.host.admissions).toHaveLength(2);
@@ -365,7 +364,7 @@ describe("batch inbox delivery through native one-at-a-time Agent queues", () =>
         f.reply(incoming[1].messageId);
         expect(f.inbox.read(page.batchId).entries).toEqual(page.entries.map(entry => ({ ...entry, requiresReply: false })));
         expect(() => f.reply(incoming[1].messageId)).toThrow();
-        expect(f.inbox.complete(page.batchId)).toEqual({ batchId: page.batchId, consumed: 2, remaining: 0 });
+        expect(f.inbox.complete(page.batchId)).toMatchObject({ batchId: page.batchId, consumed: 2, remaining: 0, replayed: false });
         admission ??= await f.host.admit();
         detach();
         expect(observed.every(items => items.length === 2 && items[0] === steer && items[1] === followUp)).toBe(true);
@@ -416,7 +415,7 @@ describe("batch inbox delivery through native one-at-a-time Agent queues", () =>
       expect(consumer.pages.length).toBeGreaterThan(1);
       expect(consumer.pages.every(page => Buffer.byteLength(JSON.stringify(page), "utf8") <= 1024 * 1024 && page.entries.length <= 32)).toBe(true);
       expect(consumer.pages.flatMap(page => page.entries.map(entry => entry.message))).toEqual(expected);
-      expect(consumer.completions).toEqual([{ batchId: consumer.pages[0].batchId, consumed: 10, remaining: 0 }]);
+      expect(consumer.completions).toMatchObject([{ batchId: consumer.pages[0].batchId, consumed: 10, remaining: 0, replayed: false }]);
       expect(f.host.agent.state.messages.filter(isWake)).toHaveLength(1);
       expect(f.host.admissions).toHaveLength(1);
       expectSuccessfulTools(f.host);
@@ -441,8 +440,8 @@ describe("batch inbox delivery through native one-at-a-time Agent queues", () =>
       const later = f.finalReply("Arrives after the immutable high watermark");
       const lastPage = f.inbox.read(firstPage.batchId, firstPage.nextOffset!);
       expect([...firstPage.entries, ...lastPage.entries].map(entry => entry.message)).toEqual(originals);
-      expect(f.inbox.complete(firstPage.batchId)).toEqual({ batchId: firstPage.batchId, consumed: 33, remaining: 1 });
-      expect(() => f.inbox.complete(firstPage.batchId)).toThrow();
+      expect(f.inbox.complete(firstPage.batchId)).toMatchObject({ batchId: firstPage.batchId, consumed: 33, remaining: 1, replayed: false });
+      expect(f.inbox.complete(firstPage.batchId)).toMatchObject({ batchId: firstPage.batchId, consumed: 33, remaining: 1, currentUnread: 1, replayed: true });
       const consumer = installBatchConsumer(f);
       await f.finishAdmission(1);
       await f.host.agent.continue();
@@ -512,7 +511,7 @@ describe("batch inbox delivery through native one-at-a-time Agent queues", () =>
       expect(f.host.admissions).toHaveLength(1);
       const page = f.inbox.read();
       expect(page.entries.map(entry => entry.message)).toEqual([original]);
-      expect(f.inbox.complete(page.batchId)).toEqual({ batchId: page.batchId, consumed: 1, remaining: 0 });
+      expect(f.inbox.complete(page.batchId)).toMatchObject({ batchId: page.batchId, consumed: 1, remaining: 0, replayed: false });
       expect(f.host.admissions).toHaveLength(1);
       expectDefaultModes(f.host);
     } finally { f.dispose(); }
@@ -531,7 +530,7 @@ describe("batch inbox delivery through native one-at-a-time Agent queues", () =>
       await f.host.agent.continue();
       expect(consumer.pages.flatMap(page => page.entries.map(entry => entry.message))).toEqual([final]);
       expect(f.replies).toEqual([]);
-      expect(consumer.completions).toEqual([{ batchId: consumer.pages[0].batchId, consumed: 1, remaining: 0 }]);
+      expect(consumer.completions).toMatchObject([{ batchId: consumer.pages[0].batchId, consumed: 1, remaining: 0, replayed: false }]);
       expect(f.host.agent.state.messages.filter(isWake)).toHaveLength(1);
       expectSuccessfulTools(f.host);
     } finally { f.dispose(); }
@@ -658,7 +657,7 @@ describe("batch inbox delivery through native one-at-a-time Agent queues", () =>
       expect(f.host.providerInputs).toHaveLength(3);
       expect(f.host.agent.state.messages.filter(isWake)).toHaveLength(1);
       expect(f.inbox.read(page.batchId).entries.map(entry => entry.message)).toEqual([first]);
-      expect(f.inbox.complete(page.batchId)).toEqual({ batchId: page.batchId, consumed: 1, remaining: 1 });
+      expect(f.inbox.complete(page.batchId)).toMatchObject({ batchId: page.batchId, consumed: 1, remaining: 1, replayed: false });
       expect(f.host.admissions).toHaveLength(2);
       f.host.respond = originalResponder;
       await f.finishAdmission(1);

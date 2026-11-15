@@ -77,6 +77,7 @@ const peer = await LocalPeer.start({
     emit({ type: "received", message });
     if (mode === "reject") throw new Error("fixture rejects delivery");
     if (mode === "hold") await new Promise<void>(resolve => blocked.add(resolve));
+    return "accepted" as const;
   },
 });
 
