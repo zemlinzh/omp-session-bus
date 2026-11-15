@@ -2,7 +2,7 @@
 
 Project-scoped local messaging between **independent top-level omp sessions in separate terminals**. Subagent messaging (`task`, `agent://`, IRC, and Agent Hub) is unchanged. No server, credentials, TCP listener, or remote service is required.
 
-Version 3.0.0 uses omp's standard extension API and native secure IPC. Dependencies remain pinned to **omp 18.17.0**; additional host verification is reported separately, not inferred from installation.
+Version 3.0.1 uses omp's standard extension API and native secure IPC. Dependencies remain pinned to **omp 18.17.0**; additional host verification is reported separately, not inferred from installation.
 
 ## Prerequisites and installation
 

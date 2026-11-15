@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.0.1
+
+### Release
+
+- Publish the already-saved required-nullable inbox, default-final reply, exact delivery fencing and bounded completion-receipt repairs on the primary `dev` branch.
+- Retain the 3.0.0 wire migration and host-exporter/runtime limitations below; this patch version introduces no additional protocol or dependency change.
+
 ## 3.0.0
 
 ### Breaking changes
